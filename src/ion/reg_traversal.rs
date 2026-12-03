@@ -9,12 +9,15 @@ struct Cursor {
 }
 
 impl Cursor {
-    /// Registers in `skip` keep their place in the order but are never
+    /// Start at the first register of `registers` whose encoding is at least
+    /// `start`, wrapping around.
+    ///
+    /// Registers in `skip` keep their place in that order but are never
     /// returned.
     #[inline]
-    fn new(registers: &PRegSet, class: RegClass, offset_hint: usize, skip: PRegSet) -> Self {
+    fn new(registers: &PRegSet, class: RegClass, start: usize, skip: PRegSet) -> Self {
         let mut mask = PRegSet::empty();
-        mask.add_up_to(PReg::new(offset_hint % PReg::MAX, class));
+        mask.add_up_to(PReg::new(start, class));
         let registers = *registers & skip.invert();
         let first = registers & mask.invert();
         let second = registers & mask;
@@ -22,6 +25,23 @@ impl Cursor {
             first: first.into_iter(),
             second: second.into_iter(),
         }
+    }
+
+    /// The encoding of the register that is `n` places into `registers`,
+    /// wrapping around, or 0 where the set is empty.
+    ///
+    /// Every register in the set is then equally likely to be the start.
+    #[inline]
+    fn nth(registers: &PRegSet, class: RegClass, n: usize) -> usize {
+        let mut bits = registers.bits[class as usize];
+        let len = bits.count_ones() as usize;
+        if len == 0 {
+            return 0;
+        }
+        for _ in 0..n % len {
+            bits &= bits - 1;
+        }
+        bits.trailing_zeros() as usize
     }
 
     fn next(&mut self) -> Option<PReg> {
@@ -77,17 +97,23 @@ impl RegTraversalIter {
             skip.add(hint);
         }
 
+        // The preferred registers start at one spread evenly over them. The
+        // non-preferred ones, which are callee-saved in normal usage, start
+        // at the encoding `offset % PReg::MAX`, which is the lowest of them
+        // for most offsets, so that values whose lifetimes are disjoint share
+        // them and the prologue saves fewer.
         let class_index = class as u8 as usize;
+        let preferred = &env.preferred_regs_by_class[class_index];
         let preferred = Cursor::new(
-            &env.preferred_regs_by_class[class_index],
+            preferred,
             class,
-            offset,
+            Cursor::nth(preferred, class, offset),
             skip,
         );
         let non_preferred = Cursor::new(
             &env.non_preferred_regs_by_class[class_index],
             class,
-            offset,
+            offset % PReg::MAX,
             skip,
         );
 
@@ -150,6 +176,27 @@ mod tests {
         RegTraversalIter::new(&env(), RegClass::Int, fixed, hint, offset, limit)
             .map(|reg| reg.hw_enc())
             .collect()
+    }
+
+    #[test]
+    fn offset_rotates_through_every_preferred_register() {
+        assert_eq!(order(None, None, 0, None), [0, 2, 4, 6, 9, 11]);
+        assert_eq!(order(None, None, 1, None), [2, 4, 6, 0, 9, 11]);
+        assert_eq!(order(None, None, 3, None), [6, 0, 2, 4, 9, 11]);
+        // The offset wraps around the number of preferred registers rather
+        // than their encodings, so that any offset may start anywhere.
+        assert_eq!(order(None, None, 4, None), [0, 2, 4, 6, 9, 11]);
+        assert_eq!(order(None, None, 41, None), [2, 4, 6, 0, 9, 11]);
+        assert_eq!(order(None, None, 63, None), [6, 0, 2, 4, 9, 11]);
+    }
+
+    // Non-preferred registers are callee-saved, so starting most scans at the
+    // lowest of them lets values that are not live at once share one, which
+    // the prologue then saves once.
+    #[test]
+    fn offset_starts_non_preferred_registers_at_its_encoding() {
+        assert_eq!(order(None, None, 10, None), [4, 6, 0, 2, 11, 9]);
+        assert_eq!(order(None, None, 12, None), [0, 2, 4, 6, 9, 11]);
     }
 
     #[test]
