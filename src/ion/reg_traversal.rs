@@ -9,10 +9,23 @@ struct Cursor {
 }
 
 impl Cursor {
+    /// Start at the register that is `offset_hint` places into `registers`,
+    /// wrapping around.
+    ///
+    /// Every register in the set is then equally likely to be tried first.
     #[inline]
     fn new(registers: &PRegSet, class: RegClass, offset_hint: usize) -> Self {
         let mut mask = PRegSet::empty();
-        mask.add_up_to(PReg::new(offset_hint % PReg::MAX, class));
+        let mut bits = registers.bits[class as usize];
+        let len = bits.count_ones() as usize;
+        if len > 0 {
+            // Clear the `offset_hint % len` lowest registers; the start is
+            // then the lowest one left.
+            for _ in 0..offset_hint % len {
+                bits &= bits - 1;
+            }
+            mask.add_up_to(PReg::new(bits.trailing_zeros() as usize, class));
+        }
         let first = *registers & mask.invert();
         let second = *registers & mask;
         Self {
@@ -109,5 +122,73 @@ impl core::iter::Iterator for RegTraversalIter {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn int(hw_enc: usize) -> PReg {
+        PReg::new(hw_enc, RegClass::Int)
+    }
+
+    /// The preferred registers are 0, 2, 4 and 6, and the non-preferred ones are 9 and 11.
+    fn env() -> MachineEnv {
+        let preferred = PRegSet::empty()
+            .with(int(0))
+            .with(int(2))
+            .with(int(4))
+            .with(int(6));
+        let non_preferred = PRegSet::empty().with(int(9)).with(int(11));
+        MachineEnv {
+            preferred_regs_by_class: [preferred, PRegSet::empty(), PRegSet::empty()],
+            non_preferred_regs_by_class: [non_preferred, PRegSet::empty(), PRegSet::empty()],
+            scratch_by_class: [None; 3],
+            fixed_stack_slots: vec![],
+        }
+    }
+
+    fn order(
+        fixed: Option<PReg>,
+        hint: Option<PReg>,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Vec<usize> {
+        RegTraversalIter::new(&env(), RegClass::Int, fixed, hint, offset, limit)
+            .map(|reg| reg.hw_enc())
+            .collect()
+    }
+
+    #[test]
+    fn offset_rotates_through_every_register() {
+        assert_eq!(order(None, None, 0, None), [0, 2, 4, 6, 9, 11]);
+        assert_eq!(order(None, None, 1, None), [2, 4, 6, 0, 11, 9]);
+        assert_eq!(order(None, None, 3, None), [6, 0, 2, 4, 11, 9]);
+        // The offset wraps around the number of registers in each set rather
+        // than their encodings, so that any offset may start anywhere.
+        assert_eq!(order(None, None, 4, None), [0, 2, 4, 6, 9, 11]);
+        assert_eq!(order(None, None, 41, None), [2, 4, 6, 0, 11, 9]);
+        assert_eq!(order(None, None, 63, None), [6, 0, 2, 4, 11, 9]);
+    }
+
+    #[test]
+    fn hint_comes_first_and_only_once() {
+        assert_eq!(order(None, Some(int(4)), 1, None), [4, 2, 6, 0, 11, 9]);
+        assert_eq!(order(None, Some(int(9)), 0, None), [9, 0, 2, 4, 6, 11]);
+    }
+
+    #[test]
+    fn limit_leaves_out_registers_and_hint_above_it() {
+        assert_eq!(order(None, None, 1, Some(5)), [2, 4, 0]);
+        assert_eq!(order(None, Some(int(6)), 0, Some(5)), [0, 2, 4]);
+        assert_eq!(order(None, Some(int(2)), 0, Some(5)), [2, 0, 4]);
+    }
+
+    #[test]
+    fn fixed_register_is_the_only_one() {
+        assert_eq!(order(Some(int(4)), Some(int(2)), 1, None), [4]);
     }
 }
