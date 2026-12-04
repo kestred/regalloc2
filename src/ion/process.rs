@@ -50,6 +50,19 @@ impl<'a, F: Function> Env<'a, F> {
         Ok(())
     }
 
+    /// Returns the first partial clobber of `preg` within the ranges of `bundle`,
+    /// where the bundle is wide.
+    fn first_partial_clobber(&self, bundle: LiveBundleIndex, preg: PReg) -> Option<ProgPoint> {
+        if !self.ctx.spillsets[self.ctx.bundles[bundle].spillset].wide {
+            return None;
+        }
+        let ranges = self.ctx.bundles[bundle]
+            .ranges
+            .iter()
+            .map(|entry| entry.range);
+        self.ctx.partial_clobbers.first(preg, ranges)
+    }
+
     pub fn try_to_allocate_bundle_to_reg<'b>(
         &mut self,
         bundle: LiveBundleIndex,
@@ -99,7 +112,24 @@ impl<'a, F: Function> Env<'a, F> {
         );
         let mut first_conflict: Option<ProgPoint> = None;
 
-        'ranges: for entry in bundle_ranges {
+        // A partial clobber conflicts like a fixed reservation, but only
+        // with a wide bundle. Conflicts past it are not counted, as past
+        // a fixed reservation.
+        let preg = PReg::from_index(reg.index());
+        let partial_clobber = if self.ctx.partial_clobbers.is_empty() {
+            None
+        } else {
+            self.first_partial_clobber(bundle, preg)
+        };
+        let (ranges, limit) = match partial_clobber {
+            Some(point) => {
+                let end = bundle_ranges.partition_point(|entry| entry.range.from <= point);
+                (&bundle_ranges[..end], point.to_index())
+            }
+            None => (&bundle_ranges[..], u32::MAX),
+        };
+
+        'ranges: for entry in ranges {
             trace!(" -> range LR {:?}: {:?}", entry.index, entry.range);
             let key = LiveRangeKey::from_range(&entry.range);
 
@@ -153,6 +183,10 @@ impl<'a, F: Function> Env<'a, F> {
                 // Otherwise, there is a conflict.
                 let preg_key = *preg_range_iter.peek().unwrap().0;
                 debug_assert_eq!(preg_key, key); // Assert that this range overlaps.
+                let conflict_from = core::cmp::max(preg_key.from, key.from);
+                if conflict_from > limit {
+                    break 'ranges;
+                }
                 let preg_range = preg_range_iter.next().unwrap().1;
 
                 trace!(" -> btree contains range {:?} that overlaps", preg_range);
@@ -183,10 +217,7 @@ impl<'a, F: Function> Env<'a, F> {
                     }
 
                     if first_conflict.is_none() {
-                        first_conflict = Some(ProgPoint::from_index(core::cmp::max(
-                            preg_key.from,
-                            key.from,
-                        )));
+                        first_conflict = Some(ProgPoint::from_index(conflict_from));
                     }
                 } else {
                     trace!("   -> conflict with fixed reservation");
@@ -199,12 +230,15 @@ impl<'a, F: Function> Env<'a, F> {
             }
         }
 
+        if let Some(point) = partial_clobber {
+            trace!("   -> conflict with partial clobber");
+            return AllocRegResult::ConflictWithFixed(max_conflict_weight, point);
+        }
         if conflicts.len() > 0 {
             return AllocRegResult::Conflict(conflicts, first_conflict.unwrap());
         }
 
         // We can allocate! Add our ranges to the preg's BTree.
-        let preg = PReg::from_index(reg.index());
         trace!("  -> bundle {:?} assigned to preg {:?}", bundle, preg);
         self.ctx.bundles[bundle].allocation = Allocation::reg(preg);
         for entry in &self.ctx.bundles[bundle].ranges {
@@ -1415,6 +1449,7 @@ impl<'a, F: Function> Env<'a, F> {
                 if matches!(req, Requirement::Register | Requirement::Limit(_)) {
                     // Check if this is a too-many-live-registers situation.
                     let range = self.ctx.bundles[bundle].ranges[0].range;
+                    let wide = self.ctx.spillsets[self.ctx.bundles[bundle].spillset].wide;
                     trace!("checking for too many live regs");
                     let mut min_bundles_assigned = 0;
                     let mut fixed_assigned = 0;
@@ -1451,6 +1486,10 @@ impl<'a, F: Function> Env<'a, F> {
                                 trace!("  -> fixed bundle");
                                 fixed_assigned += 1;
                             }
+                        }
+                        if wide && self.ctx.partial_clobbers.first(preg, [range]).is_some() {
+                            trace!("  -> partial clobber");
+                            fixed_assigned += 1;
                         }
 
                         // We also need to discard any registers that do not fit

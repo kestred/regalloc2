@@ -243,8 +243,10 @@ impl<'a, F: Function> Env<'a, F> {
         if self.bundles[from].spillset != self.bundles[to].spillset {
             // Widen the range for the target spillset to include the one being merged in.
             let from_range = self.spillsets[self.bundles[from].spillset].range;
-            let to_range = &mut self.ctx.spillsets[self.ctx.bundles[to].spillset].range;
-            *to_range = to_range.join(from_range);
+            let from_wide = self.spillsets[self.bundles[from].spillset].wide;
+            let to_spillset = &mut self.ctx.spillsets[self.ctx.bundles[to].spillset];
+            to_spillset.range = to_spillset.range.join(from_range);
+            to_spillset.wide |= from_wide;
         }
 
         self.merge_bundle_properties(from, to);
@@ -321,6 +323,8 @@ impl<'a, F: Function> Env<'a, F> {
 
             // Create a spillslot for this bundle.
             let reg = self.vreg(vreg);
+            // Width matters only to a partial clobber.
+            let wide = !self.ctx.partial_clobbers.is_empty() && self.func.is_vreg_wide(reg);
             let ssidx = self.spillsets.push(SpillSet {
                 slot: SpillSlotIndex::invalid(),
                 required: false,
@@ -328,6 +332,7 @@ impl<'a, F: Function> Env<'a, F> {
                 hint: PReg::invalid(),
                 spill_bundle: LiveBundleIndex::invalid(),
                 splits: 0,
+                wide,
                 range,
             });
             self.bundles[bundle].spillset = ssidx;

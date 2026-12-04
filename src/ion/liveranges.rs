@@ -22,7 +22,7 @@ use crate::ion::data_structures::{
 };
 use crate::{
     Allocation, Block, Function, Inst, InstPosition, Operand, OperandConstraint, OperandKind,
-    OperandPos, PReg, ProgPoint, RegAllocError, VReg, VecExt,
+    OperandPos, PReg, PRegSet, ProgPoint, RegAllocError, VReg, VecExt,
 };
 use core::convert::TryFrom;
 use smallvec::{smallvec, SmallVec};
@@ -439,8 +439,19 @@ impl<'a, F: Function> Env<'a, F> {
             // For each instruction, in reverse order, process
             // operands and clobbers.
             for inst in insns.iter().rev() {
-                // Mark clobbers with CodeRanges on PRegs.
-                for clobber in self.func.inst_clobbers(inst) {
+                // Mark clobbers with CodeRanges on PRegs, and partial
+                // clobbers apart, since a bundle may overlap them.
+                let mut clobbers = self.func.inst_clobbers(inst);
+                if clobbers != PRegSet::empty() {
+                    let partial_clobbers = self.func.inst_partial_clobbers(inst);
+                    for clobber in partial_clobbers {
+                        self.ctx
+                            .partial_clobbers
+                            .push(clobber, ProgPoint::after(inst));
+                    }
+                    clobbers.intersect_from(partial_clobbers.invert());
+                }
+                for clobber in clobbers {
                     // Clobber range is at After point only: an
                     // instruction can still take an input in a reg
                     // that it later clobbers. (In other words, the
@@ -752,6 +763,8 @@ impl<'a, F: Function> Env<'a, F> {
                 last = Some(entry.range.to);
             }
         }
+
+        self.ctx.partial_clobbers.finish();
 
         for range in &mut self.ranges {
             range.uses.reverse();

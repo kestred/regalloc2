@@ -12,6 +12,7 @@ const OPTIONS: func::Options = func::Options {
     fixed_nonallocatable: true,
     clobbers: true,
     fixed_def_clobbers: true,
+    partial_clobbers: true,
     reftypes: true,
     callsite_ish_constraints: true,
     cold_blocks: true,

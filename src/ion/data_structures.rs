@@ -302,6 +302,9 @@ pub struct SpillSet {
     pub spill_bundle: LiveBundleIndex,
     pub required: bool,
     pub splits: u8,
+    /// Whether any vreg in the set is wide, so that its bundles may not stay in a register
+    /// across a partial clobber.
+    pub wide: bool,
 
     /// The aggregate [`CodeRange`] of all involved [`LiveRange`]s. The effect of this abstraction
     /// is that we attempt to allocate one spill slot for the extent of a bundle. For fragmented
@@ -324,6 +327,66 @@ pub struct VRegData {
 pub struct PRegData {
     pub allocations: LiveRangeSet,
     pub is_stack: bool,
+}
+
+/// The points after each instruction that partially clobbers a register.
+///
+/// These are kept apart from `PRegData::allocations`, whose ranges may not overlap,
+/// since a bundle that is not wide may be allocated across them.
+#[derive(Clone, Debug, Default)]
+pub struct PartialClobbers {
+    /// The points of each register, indexed by `PReg::index`.
+    by_preg: Vec<Vec<ProgPoint>>,
+    /// The number of points in `by_preg`.
+    count: usize,
+}
+
+impl PartialClobbers {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn clear(&mut self) {
+        if self.count > 0 {
+            self.by_preg.iter_mut().for_each(Vec::clear);
+            self.count = 0;
+        }
+    }
+
+    /// Adds a partial clobber of `preg` at a point before every one added so far.
+    pub fn push(&mut self, preg: PReg, point: ProgPoint) {
+        if self.by_preg.is_empty() {
+            self.by_preg.resize(PReg::NUM_INDEX, Vec::new());
+        }
+        // Each register's points are kept in reverse until `finish`.
+        self.by_preg[preg.index()].push(point);
+        self.count += 1;
+    }
+
+    /// Puts each register's points in order once all are added.
+    pub fn finish(&mut self) {
+        if self.count > 0 {
+            self.by_preg.iter_mut().for_each(|points| points.reverse());
+        }
+    }
+
+    /// Returns the first partial clobber of `preg` within `ranges`, which are in order.
+    pub fn first(
+        &self,
+        preg: PReg,
+        ranges: impl IntoIterator<Item = CodeRange>,
+    ) -> Option<ProgPoint> {
+        let mut rest = &self.by_preg.get(preg.index())?[..];
+        for range in ranges {
+            rest = &rest[rest.partition_point(|&point| point < range.from)..];
+            match rest.first() {
+                None => return None,
+                Some(&point) if point < range.to => return Some(point),
+                Some(_) => {}
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -543,6 +606,8 @@ pub struct Ctx {
 
     pub(crate) allocated_bundle_count: usize,
 
+    pub(crate) partial_clobbers: PartialClobbers,
+
     // For debug output only: a list of textual annotations at every
     // ProgPoint to insert into the final allocated program listing.
     pub(crate) debug_annotations: FxHashMap<ProgPoint, Vec<String>>,
@@ -618,6 +683,7 @@ impl Default for Ctx {
             preferred_victim_by_class: Default::default(),
             multi_fixed_reg_fixups: Default::default(),
             allocated_bundle_count: Default::default(),
+            partial_clobbers: Default::default(),
             debug_annotations: Default::default(),
             annotations_enabled: Default::default(),
             conflict_probes: Default::default(),

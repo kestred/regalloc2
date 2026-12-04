@@ -539,7 +539,7 @@ impl CheckerState {
     }
 
     /// Update according to instruction.
-    fn update(&mut self, checkinst: &CheckerInst) {
+    fn update<F: Function>(&mut self, checkinst: &CheckerInst, f: &F) {
         self.become_defined();
 
         match checkinst {
@@ -602,6 +602,7 @@ impl CheckerState {
                 ref operands,
                 ref allocs,
                 ref clobbers,
+                ref partial_clobbers,
                 ..
             } => {
                 // For each def, (i) update alloc to reflect defined
@@ -617,6 +618,17 @@ impl CheckerState {
                 }
                 for clobber in clobbers {
                     self.remove_value(&Allocation::reg(*clobber));
+                }
+                // A partial clobber leaves the low part of the register,
+                // where a vreg that is not wide fits whole.
+                for clobber in partial_clobbers {
+                    if let CheckerState::Allocations(allocs) = self {
+                        if let Some(CheckerValue::VRegs(vregs)) =
+                            allocs.get_mut(&Allocation::reg(*clobber))
+                        {
+                            vregs.retain(|&vreg| !f.is_vreg_wide(vreg));
+                        }
+                    }
                 }
             }
         }
@@ -717,6 +729,7 @@ pub(crate) enum CheckerInst {
         operands: Vec<Operand>,
         allocs: Vec<Allocation>,
         clobbers: Vec<PReg>,
+        partial_clobbers: Vec<PReg>,
     },
 }
 
@@ -791,12 +804,18 @@ impl<'a, F: Function> Checker<'a, F> {
         // Process uses, defs, and clobbers.
         let operands: Vec<_> = self.f.inst_operands(inst).iter().cloned().collect();
         let allocs: Vec<_> = out.inst_allocs(inst).iter().cloned().collect();
-        let clobbers: Vec<_> = self.f.inst_clobbers(inst).into_iter().collect();
+        let partial = self.f.inst_partial_clobbers(inst);
+        let (partial_clobbers, clobbers) = self
+            .f
+            .inst_clobbers(inst)
+            .into_iter()
+            .partition(|&preg| partial.contains(preg));
         let checkinst = CheckerInst::Op {
             inst,
             operands,
             allocs,
             clobbers,
+            partial_clobbers,
         };
         trace!("checker: adding inst {:?}", checkinst);
         self.bb_insts.get_mut(&block).unwrap().push(checkinst);
@@ -863,14 +882,14 @@ impl<'a, F: Function> Checker<'a, F> {
             let mut state = self.bb_in.get(&block).cloned().unwrap();
             trace!("analyze: block {} has state {:?}", block.index(), state);
             for inst in self.bb_insts.get(&block).unwrap() {
-                state.update(inst);
+                state.update(inst, self.f);
                 trace!("analyze: inst {:?} -> state {:?}", inst, state);
             }
 
             for &succ in self.f.block_succs(block) {
                 let mut new_state = state.clone();
                 for edge_inst in self.edge_insts.get(&(block, succ)).unwrap() {
-                    new_state.update(edge_inst);
+                    new_state.update(edge_inst, self.f);
                     trace!(
                         "analyze: succ {:?}: inst {:?} -> state {:?}",
                         succ,
@@ -919,7 +938,7 @@ impl<'a, F: Function> Checker<'a, F> {
                     trace!("Checker error: {:?}", e);
                     errors.push(e);
                 }
-                state.update(inst);
+                state.update(inst, self.f);
                 if let Err(e) = state.check(InstPosition::After, inst, self) {
                     trace!("Checker error: {:?}", e);
                     errors.push(e);
@@ -966,13 +985,15 @@ impl<'a, F: Function> Checker<'a, F> {
                         ref operands,
                         ref allocs,
                         ref clobbers,
+                        ref partial_clobbers,
                     } => {
                         trace!(
-                            "  inst{}: {:?} ({:?}) clobbers:{:?}",
+                            "  inst{}: {:?} ({:?}) clobbers:{:?} partial clobbers:{:?}",
                             inst.index(),
                             operands,
                             allocs,
-                            clobbers
+                            clobbers,
+                            partial_clobbers
                         );
                     }
                     &CheckerInst::Move { from, into } => {
@@ -982,7 +1003,7 @@ impl<'a, F: Function> Checker<'a, F> {
                         panic!("unexpected parallel_move in body (non-edge)")
                     }
                 }
-                state.update(inst);
+                state.update(inst, self.f);
                 print_state(&state);
             }
 
@@ -1000,7 +1021,7 @@ impl<'a, F: Function> Checker<'a, F> {
                         }
                         _ => panic!("unexpected edge_inst: not a parallel move"),
                     }
-                    state.update(edge_inst);
+                    state.update(edge_inst, self.f);
                     print_state(&state);
                 }
             }

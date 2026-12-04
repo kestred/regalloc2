@@ -27,6 +27,7 @@ pub struct InstData {
     op: InstOpcode,
     operands: Vec<Operand>,
     clobbers: Vec<PReg>,
+    partial_clobbers: Vec<PReg>,
 }
 
 impl InstData {
@@ -35,6 +36,7 @@ impl InstData {
             op: InstOpcode::Branch,
             operands: vec![],
             clobbers: vec![],
+            partial_clobbers: vec![],
         }
     }
     pub fn ret() -> InstData {
@@ -42,6 +44,7 @@ impl InstData {
             op: InstOpcode::Ret,
             operands: vec![],
             clobbers: vec![],
+            partial_clobbers: vec![],
         }
     }
 }
@@ -55,6 +58,7 @@ pub struct Func {
     block_params_in: Vec<Vec<VReg>>,
     block_params_out: Vec<Vec<Vec<VReg>>>,
     num_vregs: usize,
+    wide_vregs: Vec<bool>,
     reftype_vregs: Vec<VReg>,
     debug_value_labels: Vec<(VReg, Inst, Inst, u32)>,
     cold_blocks: Vec<bool>,
@@ -118,8 +122,20 @@ impl Function for Func {
         set
     }
 
+    fn inst_partial_clobbers(&self, insn: Inst) -> PRegSet {
+        self.insts[insn.index()]
+            .partial_clobbers
+            .iter()
+            .copied()
+            .collect()
+    }
+
     fn num_vregs(&self) -> usize {
         self.num_vregs
+    }
+
+    fn is_vreg_wide(&self, vreg: VReg) -> bool {
+        self.wide_vregs[vreg.vreg()]
     }
 
     fn spillslot_size(&self, regclass: RegClass) -> usize {
@@ -156,6 +172,7 @@ impl FuncBuilder {
                 insts: vec![],
                 blocks: vec![],
                 num_vregs: 0,
+                wide_vregs: vec![],
                 reftype_vregs: vec![],
                 debug_value_labels: vec![],
                 cold_blocks: vec![],
@@ -375,6 +392,7 @@ pub struct Options {
     pub fixed_nonallocatable: bool,
     pub clobbers: bool,
     pub fixed_def_clobbers: bool,
+    pub partial_clobbers: bool,
     pub reftypes: bool,
     pub callsite_ish_constraints: bool,
     pub cold_blocks: bool,
@@ -393,6 +411,7 @@ impl Options {
         fixed_nonallocatable: false,
         clobbers: false,
         fixed_def_clobbers: false,
+        partial_clobbers: false,
         reftypes: false,
         callsite_ish_constraints: false,
         cold_blocks: false,
@@ -467,6 +486,8 @@ impl Func {
         let alloc_vreg = |builder: &mut FuncBuilder, u: &mut Unstructured| {
             let vreg = VReg::new(builder.f.num_vregs, RegClass::arbitrary(u)?);
             builder.f.num_vregs += 1;
+            let wide = !opts.partial_clobbers || bool::arbitrary(u)?;
+            builder.f.wide_vregs.push(wide);
             Ok(vreg)
         };
 
@@ -550,6 +571,7 @@ impl Func {
                 // Convert some of the operands to have special constraints:
                 // reuses, fixed, clobbers, etc.
                 let mut clobbers: Vec<PReg> = vec![];
+                let mut partial_clobbers: Vec<PReg> = vec![];
                 if operands.len() > 1 && opts.reused_inputs && bool::arbitrary(u)? {
                     convert_def_to_reuse(u, &mut operands)?;
                 } else if opts.fixed_regs && bool::arbitrary(u)? {
@@ -582,6 +604,9 @@ impl Func {
                                 continue;
                             }
                             clobbers.push(preg);
+                            if opts.partial_clobbers && bool::arbitrary(u)? {
+                                partial_clobbers.push(preg);
+                            }
                         }
                     }
                 } else if opts.clobbers && bool::arbitrary(u)? {
@@ -590,7 +615,11 @@ impl Func {
                         if clobbers.iter().any(|r| r.hw_enc() == reg) {
                             continue;
                         }
-                        clobbers.push(PReg::new(reg, RegClass::arbitrary(u)?));
+                        let preg = PReg::new(reg, RegClass::arbitrary(u)?);
+                        clobbers.push(preg);
+                        if opts.partial_clobbers && bool::arbitrary(u)? {
+                            partial_clobbers.push(preg);
+                        }
                     }
                 } else if opts.fixed_nonallocatable && bool::arbitrary(u)? {
                     operands.push(Operand::fixed_nonallocatable(PReg::new(
@@ -621,6 +650,7 @@ impl Func {
                         op: InstOpcode::Op,
                         operands,
                         clobbers,
+                        partial_clobbers,
                     },
                 );
                 avail.push(vreg);
@@ -727,11 +757,12 @@ impl core::fmt::Debug for Func {
             for inst in blockrange.iter() {
                 write!(
                     f,
-                    "    inst{}: {:?} ops:{:?} clobber:{:?}\n",
+                    "    inst{}: {:?} ops:{:?} clobber:{:?} partial:{:?}\n",
                     inst.index(),
                     self.insts[inst.index()].op,
                     self.insts[inst.index()].operands,
-                    self.insts[inst.index()].clobbers
+                    self.insts[inst.index()].clobbers,
+                    self.insts[inst.index()].partial_clobbers
                 )?;
                 if let InstOpcode::Branch = self.insts[inst.index()].op {
                     write!(f, "    params: {}\n", params_out)?;

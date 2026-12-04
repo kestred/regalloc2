@@ -1290,6 +1290,27 @@ pub trait Function {
     /// the instruction's late-point constrained to the named register.
     fn inst_clobbers(&self, insn: Inst) -> PRegSet;
 
+    /// Get the subset of `inst_clobbers` that the instruction clobbers only partially.
+    ///
+    /// The instruction preserves the low part of each such register,
+    /// where a vreg that is not wide fits whole (see `is_vreg_wide`).
+    /// Such a vreg may stay in the register across the instruction,
+    /// or be defined into it by the instruction, while a wide one may not.
+    /// For example, a call on AArch64 preserves the low 64 bits of `v8`-`v15`.
+    /// A 64-bit float may then stay in one of them across the call,
+    /// while a 128-bit vector may not.
+    ///
+    /// An allocator may treat a partial clobber as a full one.
+    fn inst_partial_clobbers(&self, _insn: Inst) -> PRegSet {
+        PRegSet::empty()
+    }
+
+    /// Does the vreg occupy more of a register than a partial clobber
+    /// preserves (see `inst_partial_clobbers`)?
+    fn is_vreg_wide(&self, _vreg: VReg) -> bool {
+        true
+    }
+
     /// Get the number of `VReg` in use in this function.
     fn num_vregs(&self) -> usize;
 
